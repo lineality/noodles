@@ -723,4 +723,42 @@ mod raw_terminal_x86_tests {
         assert!(!is_valid_linux_error_return(-4096));
         assert!(!is_valid_linux_error_return(i64::MIN));
     }
+
+    #[test]
+    fn ndl_apply_raw_mode_flags_preserves_baud_and_extra_cflag_bits() {
+        let mut ios = LinuxTermiosX86 {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0o010017 | 0o004000,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0u8; 19],
+        };
+        let preserved_before = ios.c_cflag & !(TTY_CFLAG_CSIZE | TTY_CFLAG_PARENB);
+        apply_raw_mode_flags_x86(&mut ios).unwrap();
+        let preserved_after = ios.c_cflag & !(TTY_CFLAG_CSIZE | TTY_CFLAG_PARENB);
+        assert_eq!(preserved_after, preserved_before);
+    }
+
+    #[test]
+    fn ndl_ioctl_constants_and_flag_values_match_linux_x86_64_headers() {
+        assert_eq!(SYS_IOCTL_X86_64, 16);
+        assert_eq!(IOCTL_TCGETS_X86_64, 0x5401);
+        assert_eq!(IOCTL_TCSETS_X86_64, 0x5402);
+        assert_eq!(IOCTL_TIOCGWINSZ_X86_64, 0x5413);
+        assert_eq!(TTY_CC_VTIME_INDEX, 5);
+        assert_eq!(TTY_CC_VMIN_INDEX, 6);
+        assert_eq!(TTY_RAW_VMIN_VALUE, 0);
+        assert_eq!(TTY_RAW_VTIME_DECISECONDS, 1);
+    }
+
+    #[test]
+    fn ndl_terminal_dimensions_clamps_extreme_kernel_winsize_safely() {
+        let tiny = NoodlesTerminalDimensions::assemble_clamped_terminal_dimensions(10, 5).unwrap();
+        assert_eq!(tiny.read_terminal_cols_rows().unwrap(), (40, 16));
+
+        let huge =
+            NoodlesTerminalDimensions::assemble_clamped_terminal_dimensions(999, 500).unwrap();
+        assert_eq!(huge.read_terminal_cols_rows().unwrap(), (320, 120));
+    }
 }

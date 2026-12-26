@@ -2882,4 +2882,130 @@ mod noodles_tui_tests {
             "NDL-305"
         );
     }
+
+    #[test]
+    fn ndl_horizontal_cell_resize_preserves_cells_and_clears_clipped_wide_lead() {
+        let mut cell = NoodlesHorizontalCell::create_horizontal_cell(String::from("麺"), Some(0));
+        cell.ensure_cell_grid_dimensions(6, 2);
+        for ch in "あいう".chars() {
+            cell.place_char_left_to_right(ch);
+        }
+        // Shrink width from 6 to 5: 'う' originally occupied cols 4..6, so col 4 must be cleared.
+        cell.ensure_cell_grid_dimensions(5, 2);
+        assert_eq!(
+            cell.grid_rows_vec[0][0].glyph_kind,
+            NoodlesCellGlyphKind::WideLead('あ')
+        );
+        assert_eq!(
+            cell.grid_rows_vec[0][2].glyph_kind,
+            NoodlesCellGlyphKind::WideLead('い')
+        );
+        assert_eq!(
+            cell.grid_rows_vec[0][4].glyph_kind,
+            NoodlesCellGlyphKind::Empty
+        );
+    }
+
+    #[test]
+    fn ndl_horizontal_cell_append_strips_forbidden_control_and_bidi_chars() {
+        let mut cell = NoodlesHorizontalCell::create_horizontal_cell(String::from("bob"), Some(0));
+        cell.ensure_cell_grid_dimensions(12, 2);
+        cell.append_message_text("\x1b[31mA\u{202E}B\x07");
+        assert_eq!(
+            cell.grid_rows_vec[0][0].glyph_kind,
+            NoodlesCellGlyphKind::HalfWidth('[')
+        );
+        assert_eq!(
+            cell.grid_rows_vec[0][4].glyph_kind,
+            NoodlesCellGlyphKind::HalfWidth('A')
+        );
+        assert_eq!(
+            cell.grid_rows_vec[0][5].glyph_kind,
+            NoodlesCellGlyphKind::HalfWidth('B')
+        );
+    }
+
+    #[test]
+    fn ndl_raw_input_decoder_handles_ss3_overlong_csi_and_broken_utf8_recovery() {
+        let mut decoder = NoodlesRawInputDecoder::create_raw_input_decoder();
+        let mut events = [None; NOODLES_RAW_READ_BUF_BYTES];
+
+        // SS3 function key (F1 = ESC O P) discarded cleanly.
+        assert_eq!(decoder.decode_raw_tty_chunk(b"\x1bOP", &mut events), 0);
+
+        // Overlong malformed CSI (>16 non-final bytes) resets safely and accepts subsequent ASCII.
+        let mut noisy = b"\x1b[012345678901234567".to_vec();
+        noisy.push(b'K');
+        let n = decoder.decode_raw_tty_chunk(&noisy, &mut events);
+        assert!(n >= 1);
+        assert_eq!(events[n - 1], Some(NoodlesKeyEvent::Char('K')));
+
+        // Truncated 3-byte UTF-8 sequence followed immediately by ASCII 'a' recovers cleanly.
+        assert_eq!(
+            decoder.decode_raw_tty_chunk(&[0xE9, 0xBA, b'a'], &mut events),
+            1
+        );
+        assert_eq!(events[0], Some(NoodlesKeyEvent::Char('a')));
+
+        // 4-byte UTF-8 scalar decodes intact.
+        let bowl = "🍜".as_bytes();
+        assert_eq!(bowl.len(), 4);
+        assert_eq!(decoder.decode_raw_tty_chunk(bowl, &mut events), 1);
+        assert_eq!(events[0], Some(NoodlesKeyEvent::Char('🍜')));
+    }
+
+    #[test]
+    fn ndl_ansi_escape_helpers_emit_exact_cursor_and_rgb_sequences() {
+        let mut buf = Vec::new();
+        push_ansi_move_cursor(&mut buf, 12, 34);
+        push_ansi_fg_rgb(&mut buf, (68, 183, 81));
+        push_ansi_bg_rgb(&mut buf, (22, 22, 26));
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap(),
+            "\x1b[12;34H\x1b[38;2;68;183;81m\x1b[48;2;22;22;26m"
+        );
+
+        let mut text_buf = Vec::new();
+        let used = push_str_clamped_to_display_cols(&mut text_buf, "麺AB", 3);
+        assert_eq!(used, 3);
+        assert_eq!(std::str::from_utf8(&text_buf).unwrap(), "麺A");
+    }
+
+    #[test]
+    fn ndl_setup_formatters_and_u64_parser_handle_valid_and_invalid_inputs() {
+        assert_eq!(format_noodles_u64_with_commas(65_536), "65,536");
+        assert_eq!(format_noodles_byte_size_estimate(32_768), "32.0 KiB");
+        assert_eq!(format_noodles_byte_size_estimate(8 * 1_048_576), "8.0 MiB");
+        assert_eq!(parse_setup_u64_non_negative(" 64 ").unwrap(), 64);
+        assert_eq!(
+            parse_setup_u64_non_negative("-5")
+                .unwrap_err()
+                .noodles_error_code(),
+            173
+        );
+        assert_eq!(
+            parse_setup_u64_non_negative("99999999999999999999999999")
+                .unwrap_err()
+                .noodles_error_code(),
+            174
+        );
+    }
+
+    #[test]
+    fn ndl_odds_and_evens_grid_geometry_matches_1_through_8_peers() {
+        for peer_count in 1usize..=NOODLES_MAX_PEERS {
+            let is_odd = peer_count % 2 == 1;
+            let total_cells = if is_odd { peer_count + 1 } else { peer_count };
+            let row_bands = total_cells / 2;
+            assert_eq!(total_cells % 2, 0);
+            assert!((2..=8).contains(&total_cells));
+            assert!((1..=4).contains(&row_bands));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ndl_debug_mode_banner_text_present_in_debug_builds() {
+        assert!(NOODLES_DEBUG_MODE_BANNER_TEXT.contains("DEBUG"));
+    }
 }

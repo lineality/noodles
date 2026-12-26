@@ -1987,6 +1987,70 @@ mod noodles_validated_types {
             assert_eq!(err.noodles_error_code(), 414);
         }
     }
+
+    #[test]
+    fn ndl_read_ipv4_addr_catches_bitflip_with_code_402() {
+        let valid = NoodlesIpv4Address::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap();
+        let corrupt = NoodlesIpv4Address {
+            ipv4_bits_be: valid.ipv4_bits_be ^ 0x0000_0001,
+            ipv4_bits_be_complement: valid.ipv4_bits_be_complement,
+        };
+        let err = corrupt.read_ipv4_addr().unwrap_err();
+        assert_eq!(err, NoodlesError::InternalIpv4IntegrityFailed);
+        assert_eq!(err.noodles_error_code(), 402);
+    }
+
+    #[test]
+    fn ndl_read_identity_name_str_catches_corrupt_complement_with_code_403() {
+        let mut corrupt = NoodlesIdentityName::parse_identity_name_text("alice").unwrap();
+        corrupt.name_bytes[0] ^= 0x01;
+        let err = corrupt.read_identity_name_str().unwrap_err();
+        assert_eq!(err, NoodlesError::InternalIdentityNameIntegrityFailed);
+        assert_eq!(err.noodles_error_code(), 403);
+    }
+
+    #[test]
+    fn ndl_read_absolute_path_str_catches_corrupt_complement_with_code_404() {
+        let mut corrupt =
+            NoodlesAbsolutePath::parse_absolute_path_text("/tmp/simple_noodles").unwrap();
+        corrupt.path_len = 2;
+        let err = corrupt.read_absolute_path_str().unwrap_err();
+        assert_eq!(err, NoodlesError::InternalAbsolutePathIntegrityFailed);
+        assert_eq!(err.noodles_error_code(), 404);
+    }
+
+    #[test]
+    fn ndl_read_pad_index_bytes_catches_bitflip_with_code_406() {
+        let mut corrupt = NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 1, 2]);
+        corrupt.pad_index_bytes[3] ^= 0x04;
+        let err = corrupt.read_pad_index_bytes().unwrap_err();
+        assert_eq!(err, NoodlesError::InternalPadIndexIntegrityFailed);
+        assert_eq!(err.noodles_error_code(), 406);
+    }
+
+    #[test]
+    fn ndl_read_peer_roster_catches_corrupt_count_with_code_407() {
+        let mut corrupt = NoodlesPeerRoster::create_empty_noodles_peer_roster();
+        corrupt.peer_count = 3;
+        let err = corrupt.read_noodles_peer_count().unwrap_err();
+        assert_eq!(err, NoodlesError::InternalPeerRosterIntegrityFailed);
+        assert_eq!(err.noodles_error_code(), 407);
+    }
+
+    #[test]
+    fn ndl_read_display_name_and_rgb_catch_corrupt_complements_with_codes_412_413() {
+        let mut corrupt_disp = NoodlesDisplayName::parse_display_name_text("麺").unwrap();
+        corrupt_disp.display_bytes[0] ^= 0x01;
+        let err_disp = corrupt_disp.read_display_name_str().unwrap_err();
+        assert_eq!(err_disp, NoodlesError::InternalDisplayNameIntegrityFailed);
+        assert_eq!(err_disp.noodles_error_code(), 412);
+
+        let mut corrupt_rgb = NoodlesRgbColor::from_rgb_channels(68, 183, 81);
+        corrupt_rgb.green_channel ^= 0x01;
+        let err_rgb = corrupt_rgb.read_rgb_channels().unwrap_err();
+        assert_eq!(err_rgb, NoodlesError::InternalColorRgbIntegrityFailed);
+        assert_eq!(err_rgb.noodles_error_code(), 413);
+    }
 }
 
 pub use noodles_validated_types::{
@@ -5156,5 +5220,772 @@ mod noodles_otp_tests {
             bob.read_peer_traffic_light_state(),
             NoodlesTrafficLightState::Healthy
         );
+    }
+
+    #[test]
+    fn ndl_pearson_table_is_strict_bijection() {
+        let mut seen = [false; 256];
+        for &val in NOODLES_PEARSON_TABLE.iter() {
+            assert!(!seen[val as usize]);
+            seen[val as usize] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    fn ndl_timestamp_mod_4096_handles_wraparound_and_rejects_stale_with_code_32() {
+        assert!(check_timestamp_mod_4096_within_window(5, 4090).is_ok());
+        assert!(check_timestamp_mod_4096_within_window(4090, 5).is_ok());
+        assert!(check_timestamp_mod_4096_within_window(100, 70).is_ok());
+        let err = check_timestamp_mod_4096_within_window(100, 69).unwrap_err();
+        assert_eq!(err, NoodlesError::PacketTimestampOutsideWindow);
+        assert_eq!(err.noodles_error_code(), 32);
+    }
+
+    #[test]
+    fn ndl_packet_validation_rejects_length_sender_payload_utf8_padding_and_lookback() {
+        assert_eq!(
+            parse_noodles_packet_header_fail_fast(&[0u8; 10], 100)
+                .unwrap_err()
+                .noodles_error_code(),
+            30
+        );
+
+        let mut zero_sender_pkt = [0u8; NOODLES_PACKET_SIZE];
+        zero_sender_pkt[5] = 100;
+        assert_eq!(
+            parse_noodles_packet_header_fail_fast(&zero_sender_pkt, 100)
+                .unwrap_err()
+                .noodles_error_code(),
+            31
+        );
+
+        let zero_pad = [0u8; NOODLES_PAD_LINE_SIZE];
+        let meta = NoodlesOutboundFrameMeta {
+            frame_pad_index: NoodlesPadLineIndex::from_pad_index_u32(1),
+            frame_sender_id: NoodlesCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            frame_timestamp_mod_4096: 100,
+            frame_confirmed_index_low6: 0,
+            frame_reset_action: NoodlesResetAction::NoPeerPacketYet,
+            frame_confirmed_rolling_byte: 0,
+        };
+        let mut wire = [0u8; NOODLES_PACKET_SIZE];
+        assert_eq!(
+            encode_noodles_otp_packet(
+                &meta,
+                &"a".repeat(NOODLES_PAYLOAD_LEN + 1),
+                &zero_pad,
+                &mut wire
+            )
+            .unwrap_err()
+            .noodles_error_code(),
+            37
+        );
+        assert_eq!(
+            encode_noodles_otp_packet(&meta, "ab\0cd", &zero_pad, &mut wire)
+                .unwrap_err()
+                .noodles_error_code(),
+            38
+        );
+
+        let packed_st = (1u16 << 12) | 100u16;
+        // Non-zero byte after NUL padding -> code 36.
+        let mut bad_pad_wire = [0u8; NOODLES_PACKET_SIZE];
+        bad_pad_wire[4..6].copy_from_slice(&packed_st.to_be_bytes());
+        bad_pad_wire[NOODLES_PAYLOAD_OFFSET] = b'A';
+        bad_pad_wire[NOODLES_PAYLOAD_OFFSET + 1] = 0x00;
+        bad_pad_wire[NOODLES_PAYLOAD_OFFSET + 2] = b'B';
+        let tag_pad = compute_poly1305_tag_rfc8439(
+            &[0u8; NOODLES_PAD_MAC_KEY_LEN],
+            &bad_pad_wire[0..NOODLES_MAC_COVERED_LEN],
+        )
+        .unwrap();
+        bad_pad_wire[NOODLES_TAG_OFFSET..NOODLES_PACKET_SIZE].copy_from_slice(&tag_pad);
+        let hdr_pad = parse_noodles_packet_header_fail_fast(&bad_pad_wire, 100).unwrap();
+        assert_eq!(
+            authenticate_and_decode_noodles_packet(&bad_pad_wire, hdr_pad, &zero_pad)
+                .unwrap_err()
+                .noodles_error_code(),
+            36
+        );
+
+        // Invalid UTF-8 bytes -> code 35.
+        let mut bad_utf8_wire = [0u8; NOODLES_PACKET_SIZE];
+        bad_utf8_wire[4..6].copy_from_slice(&packed_st.to_be_bytes());
+        bad_utf8_wire[NOODLES_PAYLOAD_OFFSET] = 0xFF;
+        bad_utf8_wire[NOODLES_PAYLOAD_OFFSET + 1] = 0xFE;
+        let tag_utf8 = compute_poly1305_tag_rfc8439(
+            &[0u8; NOODLES_PAD_MAC_KEY_LEN],
+            &bad_utf8_wire[0..NOODLES_MAC_COVERED_LEN],
+        )
+        .unwrap();
+        bad_utf8_wire[NOODLES_TAG_OFFSET..NOODLES_PACKET_SIZE].copy_from_slice(&tag_utf8);
+        let hdr_utf8 = parse_noodles_packet_header_fail_fast(&bad_utf8_wire, 100).unwrap();
+        assert_eq!(
+            authenticate_and_decode_noodles_packet(&bad_utf8_wire, hdr_utf8, &zero_pad)
+                .unwrap_err()
+                .noodles_error_code(),
+            35
+        );
+
+        // Lookback violation (> 8 packets behind highest authenticated) -> code 33.
+        let mut session = NoodlesPeerSessionState::create_initial_peer_session_state(0);
+        let meta_20 = NoodlesOutboundFrameMeta {
+            frame_pad_index: NoodlesPadLineIndex::from_pad_index_u32(20),
+            ..meta
+        };
+        encode_noodles_otp_packet(&meta_20, "hi", &zero_pad, &mut wire).unwrap();
+        let hdr_20 = parse_noodles_packet_header_fail_fast(&wire, 100).unwrap();
+        let dec_20 = authenticate_and_decode_noodles_packet(&wire, hdr_20, &zero_pad).unwrap();
+        session
+            .evaluate_authenticated_inbound_packet(dec_20, 1_000)
+            .unwrap();
+        assert_eq!(
+            session
+                .check_inbound_index_within_lookback(NoodlesPadLineIndex::from_pad_index_u32(11))
+                .unwrap_err()
+                .noodles_error_code(),
+            33
+        );
+    }
+
+    #[test]
+    fn ndl_forbidden_terminal_char_and_packet_control_chars_rejected_with_code_40() {
+        for ch in [
+            '\x1b', '\x07', '\t', '\n', '\r', '\x7f', '\u{009B}', '\u{202E}', '\u{FEFF}',
+        ] {
+            assert!(is_noodles_forbidden_terminal_char(ch));
+        }
+        for ch in ['a', 'Z', ' ', '　', 'あ', '麺', '１'] {
+            assert!(!is_noodles_forbidden_terminal_char(ch));
+        }
+        assert_eq!(
+            NoodlesDisplayName::parse_display_name_text("麺\u{202E}客")
+                .unwrap_err()
+                .noodles_error_code(),
+            127
+        );
+
+        let zero_pad = [0u8; NOODLES_PAD_LINE_SIZE];
+        let meta = NoodlesOutboundFrameMeta {
+            frame_pad_index: NoodlesPadLineIndex::from_pad_index_u32(1),
+            frame_sender_id: NoodlesCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            frame_timestamp_mod_4096: 100,
+            frame_confirmed_index_low6: 0,
+            frame_reset_action: NoodlesResetAction::NoPeerPacketYet,
+            frame_confirmed_rolling_byte: 0,
+        };
+        let mut wire = [0u8; NOODLES_PACKET_SIZE];
+        for hostile in ["\x1b[31mHI", "a\nb", "\u{009B}2J", "ok\u{202E}no"] {
+            assert_eq!(
+                encode_noodles_otp_packet(&meta, hostile, &zero_pad, &mut wire)
+                    .unwrap_err()
+                    .noodles_error_code(),
+                40
+            );
+        }
+
+        // Crafted inbound packet with valid Poly1305 tag carrying ESC bytes -> code 40.
+        let packed_st = (1u16 << 12) | 100u16;
+        let raw_payload = b"\x1b[31mHI";
+        let mut crafted = [0u8; NOODLES_PACKET_SIZE];
+        crafted[4..6].copy_from_slice(&packed_st.to_be_bytes());
+        crafted[NOODLES_PAYLOAD_OFFSET..NOODLES_PAYLOAD_OFFSET + raw_payload.len()]
+            .copy_from_slice(raw_payload);
+        let tag = compute_poly1305_tag_rfc8439(
+            &[0u8; NOODLES_PAD_MAC_KEY_LEN],
+            &crafted[0..NOODLES_MAC_COVERED_LEN],
+        )
+        .unwrap();
+        crafted[NOODLES_TAG_OFFSET..NOODLES_PACKET_SIZE].copy_from_slice(&tag);
+        let hdr = parse_noodles_packet_header_fail_fast(&crafted, 100).unwrap();
+        assert_eq!(
+            authenticate_and_decode_noodles_packet(&crafted, hdr, &zero_pad)
+                .unwrap_err()
+                .noodles_error_code(),
+            40
+        );
+    }
+
+    #[test]
+    fn ndl_split_next_utf8_packet_chunk_preserves_multibyte_japanese_boundaries() {
+        let long_jp = "麺".repeat(35);
+        let (chunk1, rest1) = split_next_utf8_packet_chunk(&long_jp);
+        assert_eq!(chunk1.len(), 93);
+        assert_eq!(chunk1.chars().count(), 31);
+        assert_eq!(rest1.chars().count(), 4);
+    }
+
+    #[test]
+    fn ndl_config_parsers_reject_malformed_ip_port_name_path_id_and_rgb_codes() {
+        assert_eq!(
+            NoodlesUdpPort::parse_udp_port_decimal_text("0")
+                .unwrap_err()
+                .noodles_error_code(),
+            100
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.0.a.1")
+                .unwrap_err()
+                .noodles_error_code(),
+            101
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv4_dotted_quad_text("127..0.1")
+                .unwrap_err()
+                .noodles_error_code(),
+            102
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.01.0.1")
+                .unwrap_err()
+                .noodles_error_code(),
+            103
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.0.0.256")
+                .unwrap_err()
+                .noodles_error_code(),
+            104
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.0.0")
+                .unwrap_err()
+                .noodles_error_code(),
+            105
+        );
+        assert_eq!(
+            NoodlesIdentityName::parse_identity_name_text("")
+                .unwrap_err()
+                .noodles_error_code(),
+            106
+        );
+        assert_eq!(
+            NoodlesIdentityName::parse_identity_name_text("bad name!")
+                .unwrap_err()
+                .noodles_error_code(),
+            107
+        );
+        assert_eq!(
+            NoodlesIdentityName::parse_identity_name_text(&"a".repeat(33))
+                .unwrap_err()
+                .noodles_error_code(),
+            108
+        );
+        let too_long = format!("/{}", "a".repeat(NOODLES_ABSOLUTE_PATH_MAX_BYTES));
+        assert_eq!(
+            NoodlesAbsolutePath::parse_absolute_path_text(&too_long)
+                .unwrap_err()
+                .noodles_error_code(),
+            109
+        );
+        assert_eq!(
+            NoodlesAbsolutePath::parse_absolute_path_text("relative/path")
+                .unwrap_err()
+                .noodles_error_code(),
+            110
+        );
+        assert_eq!(
+            NoodlesCollaboratorId::parse_collaborator_id_decimal_text("16")
+                .unwrap_err()
+                .noodles_error_code(),
+            111
+        );
+        assert_eq!(
+            NoodlesAbsolutePath::parse_absolute_path_text("/tmp/../etc/passwd")
+                .unwrap_err()
+                .noodles_error_code(),
+            118
+        );
+        assert_eq!(
+            NoodlesIpProtocolFamily::parse_ip_type_text("ipv5")
+                .unwrap_err()
+                .noodles_error_code(),
+            124
+        );
+        assert_eq!(
+            NoodlesIpAddress::parse_ipv6_text("fe80::1%eth0")
+                .unwrap_err()
+                .noodles_error_code(),
+            125
+        );
+        assert_eq!(
+            NoodlesRgbColor::parse_rgb_triplet_text("256,0,0")
+                .unwrap_err()
+                .noodles_error_code(),
+            128
+        );
+    }
+
+    #[test]
+    fn ndl_toml_scanner_rejects_missing_unterminated_newline_and_trailing_text() {
+        let tmp = TempDirGuardForTests::create_temp_dir("toml_scan_errs");
+        let file = tmp.dir_path.join("ramen.toml");
+        let abs = NoodlesAbsolutePath::parse_absolute_path_text(file.to_str().unwrap()).unwrap();
+
+        fs::write(&file, "self_name = \"alice\"\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "missing_key")
+                .err()
+                .unwrap()
+                .noodles_error_code(),
+            134
+        );
+        fs::write(&file, "self_name = \"alice").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .noodles_error_code(),
+            136
+        );
+        fs::write(&file, "self_name = \"ali\nce\"\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .noodles_error_code(),
+            139
+        );
+        fs::write(&file, "self_name = \"alice\" extra\n").unwrap();
+        assert_eq!(
+            scan_unique_toml_field_no_heap::<32>(&abs, "self_name")
+                .err()
+                .unwrap()
+                .noodles_error_code(),
+            140
+        );
+    }
+
+    #[test]
+    fn ndl_toml_loader_defaults_missing_display_names_and_palette_cleanly() {
+        let tmp = TempDirGuardForTests::create_temp_dir("toml_legacy_defaults");
+        let cfg_file = tmp.dir_path.join("ramen.toml");
+        fs::write(
+            &cfg_file,
+            "self_name = \"alice\"\n\
+                 self_id = 1\n\
+                 self_ip4 = \"127.0.0.1\"\n\
+                 self_port = 41001\n\
+                 peer_count = 1\n\
+                 peer_1_name = \"bob\"\n\
+                 peer_1_id = 2\n\
+                 peer_1_ip4 = \"127.0.0.1\"\n\
+                 peer_1_port = 41002\n",
+        )
+        .unwrap();
+        let cfg_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(cfg_file.to_str().unwrap()).unwrap();
+        let loaded = load_noodles_app_config_from_toml(&cfg_abs).unwrap();
+        assert_eq!(
+            loaded
+                .borrow_local_self_display_name()
+                .read_display_name_str()
+                .unwrap(),
+            "alice"
+        );
+        assert_eq!(
+            loaded.read_tui_color_palette().unwrap(),
+            NoodlesTuiColorPalette::default_noodles_tui_palette()
+        );
+    }
+
+    #[test]
+    fn ndl_movable_profile_derives_canonical_paths_after_directory_move() {
+        let tmp = TempDirGuardForTests::create_temp_dir("movable_profile");
+        let dir_a = tmp.dir_path.join("loc_a/profiles/local_users/alice");
+        let dir_b = tmp.dir_path.join("loc_b/profiles/local_users/alice");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(dir_b.parent().unwrap()).unwrap();
+
+        let dir_a_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(dir_a.to_str().unwrap()).unwrap();
+        let alice = NoodlesIdentityName::parse_identity_name_text("alice").unwrap();
+        let bob = NoodlesIdentityName::parse_identity_name_text("bob").unwrap();
+        let send_a = build_canonical_send_pad_path(&dir_a_abs, &alice, &bob).unwrap();
+        let recv_a = build_canonical_receive_pad_path(&dir_a_abs, &alice, &bob).unwrap();
+        let peer = NoodlesPeerConfigRecord::assemble_validated_peer_record(
+            bob,
+            NoodlesDisplayName::from_identity_name(&bob).unwrap(),
+            NoodlesCollaboratorId::parse_collaborator_id_u8(2).unwrap(),
+            NoodlesEndpoint::assemble_validated_endpoint(
+                NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                NoodlesUdpPort::parse_udp_port_decimal_text("41002").unwrap(),
+            )
+            .unwrap(),
+            send_a,
+            recv_a,
+        )
+        .unwrap();
+        let mut roster = NoodlesPeerRoster::create_empty_noodles_peer_roster();
+        roster.append_noodles_peer_record(peer).unwrap();
+        let cfg = NoodlesAppConfig::assemble_validated_app_config(
+            alice,
+            NoodlesDisplayName::from_identity_name(&alice).unwrap(),
+            NoodlesCollaboratorId::parse_collaborator_id_u8(1).unwrap(),
+            NoodlesEndpoint::assemble_validated_endpoint(
+                NoodlesIpAddress::parse_ipv4_dotted_quad_text("127.0.0.1").unwrap(),
+                NoodlesUdpPort::parse_udp_port_decimal_text("41001").unwrap(),
+            )
+            .unwrap(),
+            NoodlesTuiColorPalette::default_noodles_tui_palette(),
+            roster,
+        )
+        .unwrap();
+
+        let toml_a = build_profile_config_toml_path(&dir_a_abs).unwrap();
+        write_noodles_app_config_to_toml(&toml_a, &cfg).unwrap();
+        fs::rename(&dir_a, &dir_b).unwrap();
+
+        let dir_b_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(dir_b.to_str().unwrap()).unwrap();
+        let loaded =
+            load_noodles_app_config_from_toml(&build_profile_config_toml_path(&dir_b_abs).unwrap())
+                .unwrap();
+        let loaded_peer = loaded
+            .borrow_remote_peer_roster()
+            .borrow_peer_record_at_slot(0)
+            .unwrap();
+        assert_eq!(
+            loaded_peer
+                .borrow_peer_tx_pad_root()
+                .read_absolute_path_str()
+                .unwrap(),
+            format!("{}/alice_to_bob_pad", dir_b.to_str().unwrap())
+        );
+        assert_eq!(
+            loaded_peer
+                .borrow_peer_rx_pad_root()
+                .read_absolute_path_str()
+                .unwrap(),
+            format!(
+                "{}/remote_collab/bob/bob_to_alice_pad",
+                dir_b.to_str().unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn ndl_streaming_profile_walk_finds_prunes_and_selects_nth_profile() {
+        let tmp = TempDirGuardForTests::create_temp_dir("stream_walk");
+        let base_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(tmp.dir_path.to_str().unwrap()).unwrap();
+        let missing_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("missing_dir").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            walk_profile_directories_streaming(&missing_abs, |_, _| {
+                Ok(NoodlesProfileWalkAction::ContinueWalk)
+            })
+            .unwrap_err()
+            .noodles_error_code(),
+            119
+        );
+
+        let local_users = tmp.dir_path.join("profiles/local_users");
+        let alice_dir = local_users.join("alice");
+        let bob_dir = local_users.join("bob");
+        fs::create_dir_all(alice_dir.join("nested_sub")).unwrap();
+        fs::create_dir_all(&bob_dir).unwrap();
+        fs::write(alice_dir.join("ramen.toml"), "self_name = \"alice\"\n").unwrap();
+        fs::write(alice_dir.join("nested_sub/ramen.toml"), "# pruned\n").unwrap();
+        fs::write(bob_dir.join("ramen.toml"), "self_name = \"bob\"\n").unwrap();
+
+        let mut seen = Vec::new();
+        let summary = walk_profile_directories_streaming(&base_abs, |_idx, dir| {
+            seen.push(dir.read_absolute_path_str().unwrap().to_string());
+            Ok(NoodlesProfileWalkAction::ContinueWalk)
+        })
+        .unwrap();
+        assert_eq!(summary.read_walk_discovered_profile_count(), 2);
+        assert_eq!(
+            select_nth_profile_directory_from_walk(&base_abs, 2)
+                .unwrap()
+                .read_absolute_path_str()
+                .unwrap(),
+            seen[1]
+        );
+        assert_eq!(
+            select_nth_profile_directory_from_walk(&base_abs, 0)
+                .unwrap_err()
+                .noodles_error_code(),
+            122
+        );
+    }
+
+    #[test]
+    fn ndl_share_wipe_leaves_profile_intact_and_rejects_symlinks_with_code_171() {
+        let tmp = TempDirGuardForTests::create_temp_dir("share_wipe");
+        let profile_path = tmp.dir_path.join("profiles/local_users/alice");
+        fs::create_dir_all(&profile_path).unwrap();
+        fs::write(profile_path.join("ramen.toml"), "# keep\n").unwrap();
+        let profile_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(profile_path.to_str().unwrap()).unwrap();
+        let alice = NoodlesIdentityName::parse_identity_name_text("alice").unwrap();
+        let bob = NoodlesIdentityName::parse_identity_name_text("bob").unwrap();
+
+        let send_abs = build_canonical_send_pad_path(&profile_abs, &alice, &bob).unwrap();
+        let share_abs = build_canonical_share_pad_path(&profile_abs, &alice, &bob).unwrap();
+        generate_noodles_otp_padset_with_share_copy(
+            &send_abs,
+            &share_abs,
+            NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        assert!(securely_wipe_and_remove_profile_share_directory(&profile_abs).unwrap());
+        assert!(!profile_path.join("share").exists());
+        assert!(profile_path.join("alice_to_bob_pad").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.dir_path.join("outside_secret.txt");
+            fs::write(&outside, b"KEEP_SAFE").unwrap();
+            let share_dir = profile_path.join("share/bob");
+            fs::create_dir_all(&share_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, share_dir.join("stray_link")).unwrap();
+            let err = securely_wipe_and_remove_profile_share_directory(&profile_abs).unwrap_err();
+            assert_eq!(err, NoodlesError::PadShareSymlinkDetected);
+            assert_eq!(err.noodles_error_code(), 171);
+            assert_eq!(fs::read(&outside).unwrap(), b"KEEP_SAFE");
+        }
+    }
+
+    #[test]
+    fn ndl_error_log_appends_terse_code_and_rejects_symlink_with_code_315() {
+        let tmp = TempDirGuardForTests::create_temp_dir("err_log");
+        let log_file = tmp.dir_path.join("simple_noodles_error.log");
+        let log_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(log_file.to_str().unwrap()).unwrap();
+
+        append_noodles_error_log_entry(
+            &log_abs,
+            NoodlesError::PacketTimestampOutsideWindow,
+            "rx_drop",
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&log_file).unwrap().contains("NDL-32"));
+
+        #[cfg(unix)]
+        {
+            let target = tmp.dir_path.join("protected.txt");
+            fs::write(&target, b"SAFE").unwrap();
+            let link_path = tmp.dir_path.join("link_log.log");
+            std::os::unix::fs::symlink(&target, &link_path).unwrap();
+            let link_abs =
+                NoodlesAbsolutePath::parse_absolute_path_text(link_path.to_str().unwrap()).unwrap();
+            let err =
+                append_noodles_error_log_entry(&link_abs, NoodlesError::SocketWriteFailed, "test")
+                    .unwrap_err();
+            assert_eq!(err, NoodlesError::ErrorLogWriteFailed);
+            assert_eq!(err.noodles_error_code(), 315);
+            assert_eq!(fs::read(&target).unwrap(), b"SAFE");
+        }
+    }
+
+    #[test]
+    fn ndl_pad_manager_rejects_exhausted_wrong_len_and_symlink_with_exact_codes() {
+        let tmp = TempDirGuardForTests::create_temp_dir("pad_errs");
+        let root_abs =
+            NoodlesAbsolutePath::parse_absolute_path_text(tmp.dir_path.to_str().unwrap()).unwrap();
+        let mut buf = [0u8; NOODLES_PAD_LINE_SIZE];
+        assert_eq!(
+            consume_next_tx_pad_line_destructive(&root_abs, &mut buf)
+                .unwrap_err()
+                .noodles_error_code(),
+            163
+        );
+
+        let pad_dir = tmp.dir_path.join("padnest_0_000/pad_000");
+        fs::create_dir_all(&pad_dir).unwrap();
+        let page0 = pad_dir.join("page_000");
+        fs::write(&page0, b"too_short").unwrap();
+        assert_eq!(
+            read_rx_pad_line_nondestructive(
+                &root_abs,
+                NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 0]),
+                &mut buf,
+            )
+            .unwrap_err()
+            .noodles_error_code(),
+            166
+        );
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&page0).unwrap();
+            let outside = tmp.dir_path.join("outside_pad");
+            fs::write(&outside, vec![0x42u8; 32_768]).unwrap();
+            std::os::unix::fs::symlink(&outside, &page0).unwrap();
+            assert_eq!(
+                consume_next_tx_pad_line_destructive(&root_abs, &mut buf)
+                    .unwrap_err()
+                    .noodles_error_code(),
+                170
+            );
+            assert_eq!(fs::read(&outside).unwrap(), vec![0x42u8; 32_768]);
+        }
+    }
+
+    #[test]
+    fn ndl_pad_size_spec_computes_contiguous_totals_and_rejects_zero_and_oversized() {
+        let spec = NoodlesPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 1, 10).unwrap();
+        assert_eq!(spec.read_pad_size_total_lines().unwrap(), 68_096);
+        assert_eq!(spec.read_pad_size_total_pages().unwrap(), 266);
+        assert_eq!(
+            spec.read_pad_size_total_files_with_share_copy().unwrap(),
+            532
+        );
+        assert_eq!(
+            spec.read_pad_size_logical_bytes_single_copy().unwrap(),
+            68_096 * 128
+        );
+        assert_eq!(
+            spec.read_pad_size_logical_bytes_with_share_copy().unwrap(),
+            68_096 * 256
+        );
+        assert_eq!(
+            spec.read_pad_size_typical_disk_bytes_single_copy().unwrap(),
+            266 * 32_768
+        );
+        assert_eq!(
+            NoodlesPadSizeSpec::assemble_pad_size_from_hierarchy_counts(0, 0, 0)
+                .unwrap_err()
+                .noodles_error_code(),
+            173
+        );
+        assert_eq!(
+            NoodlesPadSizeSpec::assemble_pad_size_from_hierarchy_counts(1, 0, 0)
+                .unwrap_err()
+                .noodles_error_code(),
+            174
+        );
+    }
+
+    #[test]
+    fn ndl_bottoms_up_tx_truncates_deletes_empty_page_and_rolls_to_page_001() {
+        let tmp = TempDirGuardForTests::create_temp_dir("tx_rollover");
+        let send_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let share_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("share_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            generate_noodles_otp_padset_with_share_copy(
+                &send_abs,
+                &share_abs,
+                NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 1, 255]),
+            )
+            .unwrap(),
+            512
+        );
+
+        let page0 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_000");
+        let page1 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_001");
+        let mut line_buf = [0u8; NOODLES_PAD_LINE_SIZE];
+        for expected_line in 0u8..=255u8 {
+            let used = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+            assert_eq!(
+                used.read_pad_index_bytes().unwrap(),
+                [0, 0, 0, expected_line]
+            );
+            assert!(!is_pad_line_all_zeros(&line_buf));
+        }
+        assert!(!page0.exists());
+
+        let rolled = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+        assert_eq!(rolled.read_pad_index_bytes().unwrap(), [0, 0, 1, 0]);
+        assert_eq!(fs::metadata(&page1).unwrap().len(), 32_640);
+    }
+
+    #[test]
+    fn ndl_bottoms_up_rx_out_of_order_and_lookback_pruner_trim_tail_cleanly() {
+        let tmp = TempDirGuardForTests::create_temp_dir("rx_ooo_prune");
+        let send_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let recv_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("recv_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        generate_noodles_otp_padset_with_share_copy(
+            &send_abs,
+            &recv_abs,
+            NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        let page0 = tmp.dir_path.join("recv_pad/padnest_0_000/pad_000/page_000");
+        let mut prune_cursor: u32 = 0;
+        let mut buf = [0u8; NOODLES_PAD_LINE_SIZE];
+
+        // Line 0 permanently lost; lines 1..=8 arrive out of order -> file stays 32,768 B.
+        for line_u8 in 1u8..=8u8 {
+            let idx = NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, line_u8]);
+            burn_authenticated_rx_pad_line_and_prune(
+                &recv_abs,
+                idx,
+                u32::from(line_u8),
+                &mut prune_cursor,
+            )
+            .unwrap();
+        }
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768);
+        assert_eq!(
+            read_rx_pad_line_nondestructive(
+                &recv_abs,
+                NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 2]),
+                &mut buf
+            )
+            .unwrap_err()
+            .noodles_error_code(),
+            164
+        );
+
+        // Line 9 triggers lookback pruning of stale line 0 and reclaims all 10 trailing slots.
+        let idx9 = NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 9]);
+        burn_authenticated_rx_pad_line_and_prune(&recv_abs, idx9, 9, &mut prune_cursor).unwrap();
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 10 * 128);
+    }
+
+    #[test]
+    fn ndl_bottoms_up_crash_recovery_skips_trailing_zeroed_slot_without_reuse() {
+        let tmp = TempDirGuardForTests::create_temp_dir("crash_recovery");
+        let send_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("send_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        let share_abs = NoodlesAbsolutePath::parse_absolute_path_text(
+            tmp.dir_path.join("share_pad").to_str().unwrap(),
+        )
+        .unwrap();
+        generate_noodles_otp_padset_with_share_copy(
+            &send_abs,
+            &share_abs,
+            NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 255]),
+        )
+        .unwrap();
+
+        let page0 = tmp.dir_path.join("send_pad/padnest_0_000/pad_000/page_000");
+        {
+            let mut f = OpenOptions::new().write(true).open(&page0).unwrap();
+            f.seek(SeekFrom::Start(32_640)).unwrap();
+            f.write_all(&[0u8; NOODLES_PAD_LINE_SIZE]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        assert_eq!(
+            find_first_available_noodles_pad_index(&send_abs).unwrap(),
+            Some(NoodlesPadLineIndex::from_pad_index_bytes([0, 0, 0, 1]))
+        );
+        let mut line_buf = [0u8; NOODLES_PAD_LINE_SIZE];
+        let consumed = consume_next_tx_pad_line_destructive(&send_abs, &mut line_buf).unwrap();
+        assert_eq!(consumed.read_pad_index_bytes().unwrap(), [0, 0, 0, 1]);
+        assert_eq!(fs::metadata(&page0).unwrap().len(), 32_768 - 2 * 128);
     }
 }
