@@ -24,8 +24,8 @@
 ## About Noodles: 
 - Peer-to-peer instant-messenger: Type & Enter to send text; 'esc' then 'q' to quit
 - Text-User-Interface (TUI) in terminal 
-- Vertical Japanese-style text lanes
-- Designed for kana/kanji (but any UTF-8 works)
+- Basic 2xN grid of current-text (with bottom-bar for local-user for odd-number teams).
+- Any UTF-8 works.
 - Using ipv6 works across public-internet WAN connections / Using ipv4 works within LAN (Local Area) networks.
 - Encrypted with pre-shared One-Time Pads over User Datagram Protocol (UDP) 
 - Experimental: Not guaranteed to work on every platform or terminal stack
@@ -224,7 +224,7 @@ You can edit `self_display_name`, `peer_N_display_name`, and the RGB palette key
 
 #### Host, Filesystem, Terminal, and Implementation Attacks
 * **Guarding Against Lingering Key Material and Crash-Induced Pad Reuse:** Used pad lines are zero-overwritten and flushed to disk (`sync_all`) before tail truncation, `<profile>/share/` is automatically zero-overwritten and deleted on boot before opening any socket, and crash recovery skips any trailing zeroed slot so a pad line is never reused after power loss. All-zero entropy blocks are also rejected during generation.
-* **Guarding Against Terminal Escape-Sequence Injection and Visual Spoofing:** Three-boundary filtering (local keyboard/paste input, wire encode/decode `RMN-40`, vertical lane display, and display names) blocks C0 controls (`Escape`, `Bell`, `Tab`, `Backspace`, `Carriage Return`, `Line Feed`), `Delete`, 8-bit C1 terminal command introducers (`0x80..=0x9F`), Unicode bidirectional text-reversing overrides, and `Control`/`Alt` chords.
+* **Guarding Against Terminal Escape-Sequence Injection and Visual Spoofing:** Three-boundary filtering (local keyboard/paste input, wire encode/decode `RMN-40`, lane display, and display names) blocks C0 controls (`Escape`, `Bell`, `Tab`, `Backspace`, `Carriage Return`, `Line Feed`), `Delete`, 8-bit C1 terminal command introducers (`0x80..=0x9F`), Unicode bidirectional text-reversing overrides, and `Control`/`Alt` chords.
 * **Guarding Against Symlink Redirection and Path Traversal:** Pad page files (`RMN-170`), `share/` cleanup (`RMN-171`), profile directory walking, and `noodles_error.log` (`RMN-308`) all reject symbolic links before opening or wiping files; `RamenAbsolutePath` rejects relative paths and `..` traversal components (`RMN-118`).
 * **Guarding Against Configuration Shadowing and Parser Denial of Service:** The zero-heap `ramen.toml` scanner enforces a hard byte-scan ceiling (`RMN-137`) and scans to end-of-file to reject duplicate keys (`RMN-143`).
 * **Guarding Against Information and Personal-Data Leakage in Production Errors:** Production-release binaries compile out `Debug`, `Display`, `eprintln!`, and panic text (silent panic hook), logging and displaying strictly 2-byte `RMN-<code>` codes with zero file paths, IP addresses, or message content.
