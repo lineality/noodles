@@ -23,14 +23,17 @@
 
 ## About Noodles: 
 - Peer-to-peer instant-messenger: Type & Enter to send text; 'esc' then 'q' to quit
+- No 3rd Party crates (all 'vanilla' Rust)
+- DOES use 'unsafe' for interfacing with 'raw' terminal (because Rust is not interoperable with c-posix at a low level)
 - Text-User-Interface (TUI) in terminal 
 - Basic 2xN grid of current-text (with bottom-bar for local-user for odd-number teams).
 - Any UTF-8 works.
 - Using ipv6 works across public-internet WAN connections / Using ipv4 works within LAN (Local Area) networks.
 - Encrypted with pre-shared One-Time Pads over User Datagram Protocol (UDP) 
-- Experimental: Not guaranteed to work on every platform or terminal stack
 - Built for POSIX systems (pad generation reads `/dev/urandom`)
 - Written in Rust; designed to be modular and easy to modify
+- Experimental: Not guaranteed to work on every platform or terminal stack
+
 
 **Zero-dependency, Linux `x86_64`, peer-to-peer One-Time Pad encrypted text over User Datagram Protocol.**
 
